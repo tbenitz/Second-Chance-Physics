@@ -229,3 +229,21 @@ test('timed launch can be rewound, released early, or held past its trigger',()=
   assert.ok(!state(sim).timed && state(sim).p[0]>.19);
   sim.dispose();
 });
+
+test('a sandbox can compute its untouched reference after branching, without consuming edits',async()=>{
+  const l={theme:'lab',duration:2,target:0,bodies:[box([0,4,0])]};
+  const film=new Film(l,{hz:30},'sandbox',0);
+  await film.originalRun(()=>{});
+  film.seek(3);
+  const atFork=film.frame;
+  film.edit(0,{frozen:true},'Freeze');
+  film.seek(32);
+  const saved=film.frame;
+  await film.completeReference(()=>{});
+  assert.equal(film.frame,saved);
+  assert.equal(film.reference.frames[3],atFork);
+  assert.equal(film.reference.frames.length,61);
+  assert.ok(read(film.original,0).p[1]<1);
+  assert.ok(read(film.frame,0).p[1]>3);
+  film.sim.dispose()
+});

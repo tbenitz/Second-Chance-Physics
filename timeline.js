@@ -60,6 +60,26 @@ export class Film {
     }
     this.at=0;
   }
+  // A sandbox starts immediately with no prerecorded future. For comparison,
+  // finish the untouched branch in a separate world without disturbing edits.
+  async completeReference(progress){
+    const frames=this.reference.frames;
+    if(frames.length>this.max)return;
+    const original=new Sim(this.level,this.options);
+    try{
+      original.restore(frames.at(-1));
+      let stamp=performance.now();
+      while(frames.length<=this.max){
+        if(this.bytes>CAP)throw Error('Insufficient recording budget for comparison.');
+        const frame=original.step();
+        frames.push(frame);this.bytes+=frameBytes(frame);
+        if(performance.now()-stamp>45){
+          progress((frames.length-1)/this.max);
+          await new Promise(resolve=>setTimeout(resolve,0));stamp=performance.now()
+        }
+      }
+    }finally{original.dispose()}
+  }
   seek(at){
     let next=Math.min(this.max,Math.max(0,Math.round(at)));
     if(next<this.at)this.rewound+=(this.at-next)/this.hz;
@@ -81,7 +101,7 @@ export class Film {
     const b=this.branches[i],start=duplicate?b.frames.length-1:this.at;
     const part=e=>e.at<=start;
     this.branches.push({name:'Take '+String(++this.serial).padStart(2,'0'),start:duplicate?b.start:start,
-      frames:b.frames.slice(0,start+1),marks:b.marks.filter(part),edits:b.edits.filter(part)});
+      score:duplicate?b.score:undefined,frames:b.frames.slice(0,start+1),marks:b.marks.filter(part),edits:b.edits.filter(part)});
     this.use(this.branches.length-1,start)
   }
   edit(i,patch,action){
@@ -89,6 +109,8 @@ export class Film {
     if(d.fixed||d.locked)throw Error('Choose an unlocked object.');
     if(this.at===this.max)throw Error('Rewind before making a change.');
     if(this.changes.length>=this.budget)throw Error('No interventions left. Rewind before an edit or undo.');
+    if(patch.frozen===true&&this.level.noFreeze)throw Error('Object freeze is unavailable in this challenge.');
+    if((!this.active||this.branch.frames.length>this.at+1)&&this.branches.length>=24)throw Error('Delete an older take before changing this future.');
     this.sync();
     if(!this.sim.edit(i,patch))throw Error('Blocked by another object or boundary.');
     const updated=this.sim.capture();

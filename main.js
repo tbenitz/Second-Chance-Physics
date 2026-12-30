@@ -35,14 +35,18 @@ const defaults={quality:1,backend:'auto',sound:true,hz:30,solver:6,compression:t
 let profile=await get('preferences').catch(()=>null)||{};
 const settings={...defaults,...profile.settings};
 const records=profile.records||{},saves=profile.saves||[];
+const countWins=()=>levels.filter((l,i)=>records['campaign-'+i]).length;
+const rewards={1:'Momentum brake',3:'Orbit shot',6:'Extended takes',9:'Reverse spin',12:'Precision relay',15:'Overtime',18:'Midnight shift'};
+const free=(n)=>sandbox()||countWins()>=n;
 const persist=()=>put('preferences',{version:1,settings,records,saves}).catch(()=>notify('Browser storage unavailable. This session will stay in memory.'));
 paint();
 const renderer=await makeRenderer(settings);
 const view=new View(renderer,settings,i=>$text('camText',cameras[i]));
 let f,dir=0,rate=1,carry=0,last=0,busy=true,watched=false,intro=false,firstHit=0,detect=false,solved=false,clean=false,elapsed=0,timing=false,expired=false,recorded=0;
-let tool='',drag=null,selection=-1,ready=false,markDirty=true,preview=null,skipTap=false;
+let tool='',drag=null,selection=-1,ready=false,markDirty=true,preview=null;
 const sandbox=()=>f.mode==='sandbox';
 const active=()=>f.mode==='trial'&&timing;
+const trialTime=()=>countWins()>=15?75:60;
 const gated=()=>f.mode==='detective'&&!detect;
 const pause=()=>play(0);
 const labelBody=i=>f.level.bodies[i]?.name||'Floor';
@@ -68,6 +72,11 @@ function showError(err){
   dialog('Could not load scene',`<p>${esc(err.message)}. Check the connection to the asset repositories and try again.</p><div class="row">${btn('retry','rotate-ccw','Retry','primary')}${btn('browse','layout-grid','Scenarios')}</div>`);
   act('retry',()=>start(f?.index||0,f?.mode||'campaign',f?.level,f?.options));act('browse',()=>gallery())
 }
+function firstCollision(){
+  // Let stacked props settle before choosing the event to investigate.
+  const contacts=f.reference.frames.flatMap(a=>a.events).filter(e=>e.a>=0&&e.b>=0);
+  return contacts.find(e=>e.speed>1.1&&e.impulse>2)||contacts[0]
+}
 function generation(seed,options){
   return new Promise((resolve,reject)=>{
     const w=new Worker(new URL('./validate.js',import.meta.url),{type:'module'});
@@ -90,6 +99,9 @@ async function start(index,mode='campaign',level=null,options=null,save=null,see
       index=levels.findIndex(l=>l.theme===level.theme)
     }
     level??=forMode(index,mode);
+    if(countWins()>=18&&mode==='campaign'&&!save&&settings.midnight){
+      level.sky='modern_buildings_night';level.exposure=.8
+    }
     if(estimate(level.bodies.length,options.hz,level.duration)>CAP*.88)throw Error('Reduce frequency or duration for this many bodies');
     f?.sim.dispose();
     f=new Film(level,options,mode,index,save);
@@ -97,11 +109,10 @@ async function start(index,mode='campaign',level=null,options=null,save=null,see
     if(!save)await f.originalRun(t=>spinner('Simulating accident  ·  '+Math.round(t*100)+'%'));
     await view.load(f,t=>spinner('Loading '+locations[index]+'  ·  '+Math.round(t*100)+'%'));
     view.setGhost(null);view.setPreview(null);
-    const events=f.reference.frames.flatMap(a=>a.events).filter(e=>e.a>=0&&e.b>=0);
-    firstHit=events[0]?.time??1;
+    firstHit=firstCollision()?.time??1;
     watched=!!save||sandbox();intro=false;detect=!!save?.detect;expired=false;timing=!!save?.timing;elapsed=save?.elapsed||0;
-    if(gated()&&watched)detect=!!save.detect;
-    solved=false;recorded=0;
+
+    solved=!!f.branch.score;recorded=0;
     $text('title',level.title);$text('goal',level.goal);
     $text('meta',mode==='endless'?'Seed '+level.seed+'  /  '+locations[index]:modes[mode][0]+'  '+int(index+1)+'  /  '+locations[index]);
     $('tag').querySelector('span').textContent=level.bodies[level.target]?.name||'';
@@ -120,8 +131,11 @@ function guide(){
   if(clean||view.compare||!$('editor').hidden)return rowGuide('');
   if(expired){rowGuide(`<div class="msg"><b>Time’s up</b></div>${btn('retryTrial','rotate-ccw','Try again','primary')}`);act('retryTrial',()=>start(f.index,f.mode));return}
   if(dir){
-    rowGuide(intro?btn('skip','step-forward','Skip intro','glass'):'');
-    if(intro)act('skip',skip);return
+    rowGuide(intro&&!gated()?btn('skip','step-forward','Skip intro','glass'):'');
+    if(intro&&!gated())act('skip',skip);return
+  }
+  if(gated()&&!watched&&f.at>0){
+    rowGuide(btn('watchRest','play','Continue investigation','primary'));act('watchRest',()=>play(1));return
   }
   if(gated()&&watched){
     rowGuide(btn('investigate','search','Identify first collision','primary'));act('investigate',investigate);return
@@ -141,7 +155,7 @@ function guide(){
     const sub=won?score+' pts  ·  '+Math.floor(f.result().condition)+'% intact'+(f.mode==='alternate'?'  ·  '+f.solutions.length+' solutions':''):f.result().progress;
     rowGuide(`<div class="msg"><b class="${won?'success':''}">${won?'Accident averted':f.active?'Try another take':'Accident recorded'}</b><small>${esc(sub)}</small></div>${btn('goBack','rewind',won?'Try again':'Rewind to start',won?'glass':'primary')}${won?btn('continue','arrow-right',next&&f.mode!=='custom'?'Next':'Scenarios','primary'):''}`);
     act('goBack',()=>{
-      if(f.active){view.compare=false;f.use(0,f.max);solved=false}
+      if(f.active){view.compare=false;f.use(0,f.max);solved=false;elapsed=0}
       play(-2)
     });
     if(won)act('continue',()=>next&&f.mode!=='custom'?start(f.index+1,f.mode):gallery())
@@ -160,6 +174,7 @@ function refresh(){
   $('reverse').classList.toggle('on',dir<0);$('forward').classList.toggle('on',dir>1);
   $('undo').disabled=!f.undo.length;$('redo').disabled=!f.redo.length;
   $('branches').querySelector('span').textContent=f.branch.name;
+  $('angle').hidden=!view.compare;
   $('compare').disabled=!f.active;$('fork').disabled=gated();
   $('compare').classList.toggle('on',view.compare);
   $('halves').hidden=!view.compare;$('brief').hidden=view.compare||clean||!$('editor').hidden;
@@ -171,7 +186,7 @@ function updateClock(){
   $text('current',time(f.at/f.hz));
   $('scrub').value=f.at;$('head').style.left=f.at*100/f.max+'%';
   const result=evaluate(f.level,f.frame,f.mode);
-  $text('objective',(active()?Math.max(0,60-Math.floor(elapsed))+'s  ·  ':'')+(watched?result.progress:''));
+  $text('objective',(active()?Math.max(0,trialTime()-Math.floor(elapsed))+'s  ·  ':'')+(watched?result.progress:''));
   if(view.compare){
     const before=evaluate(f.level,f.original,f.mode);
     $('halves').firstElementChild.textContent='Original · '+Math.floor(before.condition)+'% intact';
@@ -219,6 +234,7 @@ function dismiss(){
 }
 function play(direction){
   if(busy||expired&&direction)return;
+  if(direction&&$('editor').querySelector('#draftState')?.textContent.startsWith('Draft')&&!$('editor').hidden)return notify('Apply your draft or close the editor to play.');
   if(direction<0&&gated())return notify('Identify the first collision before rewinding.');
   if(direction){
     if(direction>0&&f.at===f.max){if(gated())return investigate();f.seek(0)}
@@ -247,7 +263,9 @@ function finish(award=true){
     if(score>0){
       cue('win');timing=false;solved=true;
       const id=f.mode+'-'+(f.mode==='endless'?f.level.seed:f.index);
-      records[id]=Math.max(score,records[id]||0);persist()
+      const count=countWins();
+      records[id]=Math.max(score,records[id]||0);persist();
+      if(countWins()>count&&rewards[countWins()])notify('Unlocked · '+rewards[countWins()])
     }
   }
   refresh()
@@ -265,13 +283,13 @@ function restart(){
 }
 function frame(now){
   requestAnimationFrame(frame);
-  if(busy||!f)return;
+  if(busy||!f||!view.ground)return;
   const raw=(now-last)/1000,dt=clamp(raw,0,.18);last=now;
   if(!document.hidden&&timing&&!expired&&!solved){
     elapsed+=raw;
-    if(active()&&elapsed>=60){expired=true;pause();dismiss();$('menu').close();refresh()}
+    if(active()&&elapsed>=trialTime()){expired=true;pause();dismiss();$('menu').close();refresh()}
   }
-  view.move(dt,dir!==0);
+  view.moving=dir!==0;view.move(dt,dir!==0);
   if(dir&&dt>0){
     const slow=intro&&settings.dramatic&&Math.abs(f.frame.time-firstHit)<.23?.35:1;
     carry+=Math.abs(dir)*dt*f.hz*rate*slow;
@@ -280,7 +298,7 @@ function frame(now){
       const start=performance.now();
       while(carry>=1&&performance.now()-start<20){
         moved=true;carry--;
-        if(dir<0){f.seek(f.at-1);if(!f.at){pause();view.setCam(0);break}}
+        if(dir<0){f.seek(f.at-1);if(!f.at){pause();break}}
         else{
           f.step();
           hit(f.frame.events,f.level.bodies,rate*slow);
@@ -298,7 +316,7 @@ function frame(now){
   }
   if(markDirty)drawTrack();
   if(view.dirty){
-    if(dir&&settings.quality<4&&raw>.062&&now-(view.adjusted||0)>1300&&view.accuracy>.58){
+    if(dir&&settings.quality<4&&raw>.055&&now-(view.adjusted||0)>1300&&view.accuracy>.58){
       view.accuracy=Math.max(.58,view.accuracy-.11);view.adjusted=now;view.resize()
     }else if(!dir&&view.accuracy!==1){view.accuracy=1;view.resize()}
     const nextFrame=f.at+1;
@@ -311,10 +329,10 @@ function setCollapse(value){
   document.body.style.setProperty('--dock',value?'36px':(innerHeight<=720?'135px':'153px'));markDirty=true
 }
 $('speed').innerHTML=[.05,.1,.25,.5,1,2,4].map(x=>'<option value="'+x+'">'+x+'×</option>').join('');
-$('speed').onchange=()=>rate=+$('speed').value;
+$('speed').onchange=()=>{rate=+$('speed').value;$('speed').blur()};
 act('play',()=>dir?pause():play(1));act('reverse',()=>dir<0?pause():play(-1));
 act('forward',()=>dir===4?pause():play(4));act('next',()=>seek(f.at+1));act('back',()=>seek(f.at-1));
-act('restart',restart);act('collapse',()=>setCollapse(true));act('expand',()=>setCollapse(false));
+act('restart',restart);act('collapse',()=>{clean=view.clean=true;setCollapse(true);refresh()});act('expand',()=>{clean=view.clean=false;setCollapse(false);refresh()});
 $('scrub').oninput=e=>seek(+e.target.value);
 addEventListener('resize',()=>setCollapse($('dock').hidden));
 requestAnimationFrame(frame);
@@ -334,6 +352,8 @@ function select(i,power=''){
   const actions=[['move','move-3d','Move'],['rotate','rotate-3d','Rotate'],['push','wind','Momentum'],['recover','rewind','Rewind']];
   if(!f.level.noFreeze||(a.frozen&&!a.timed))actions.push(['freeze','snowflake',a.frozen&&!a.timed?'Release':'Freeze']);
   if(a.timed)actions.push(['early','play','Release']);
+  if(free(1)&&!a.frozen&&speed>.05&&speed<=8)actions.push(['brake','gauge','Brake']);
+  if(free(9)&&!a.frozen&&Math.hypot(...a.w)>.01)actions.push(['spin','rotate-ccw','Reverse spin']);
   if(d.link)actions.push(['link','link',a.linked?'Detach':'Reconnect']);
   const list=f.level.bodies.map((b,k)=>[k,int(k+1)+' · '+b.name+(b.fixed||b.locked?'  /  locked':'')]);
   panel.innerHTML=`<div class="row"><h3>${esc(d.name)}</h3>${btn('focus','focus','','','title="Inspect close up"')}${btn('deselect','x','','','aria-label="Close inspector"')}</div>
@@ -351,11 +371,13 @@ function select(i,power=''){
   if(available){
     for(const [k] of actions)act('do'+k,()=>{
       if(k==='freeze')return apply({frozen:a.timed?true:!a.frozen},a.frozen&&!a.timed?'Release':'Freeze');
+      if(k==='brake')return apply({v:[0,0,0]},'Brake');
+      if(k==='spin')return apply({w:a.w.map(n=>-n)},'Reverse spin');
       if(k==='early')return apply({frozen:false},'Release');
       if(k==='link')return apply({linked:!a.linked},a.linked?'Detach':'Reconnect');
       select(i,k)
     });
-    if(power)adjust(a,d,power);
+    if(power&&!(power==='recover'&&!f.at))adjust(a,d,power);
     else $('adjust').innerHTML='<small>Choose a power to edit this moment.</small>'
   }
   refresh()
@@ -363,7 +385,7 @@ function select(i,power=''){
 function apply(patch,action){
   try{
     f.edit(selection,patch,action);
-    cue('edit');dismiss();view.setCam(view.camera===5?0:view.camera);
+    cue('edit');dismiss();
     notify(action+' applied  ·  '+f.branch.name);refresh()
   }catch(err){notify(err.message)}
 }
@@ -402,7 +424,7 @@ function adjust(a,d,k){
     }
     const limited=!sandbox()&&!rotate&&!recover&&amount>max+.001;
     const valid=!limited&&(!move&&!rotate&&!recover||f.sim.canPlace(selection,p,q));
-    preview={patch,k};view.setPreview({p,q},valid);
+    preview={patch,k};view.setPreview({p,q,v:patch.v},valid);
     $('apply').disabled=!valid||(!recover&&!amount);
     $('valid').className=valid?'success mono':'warn mono';
     $text('valid',limited?'Limit '+max+' '+unit:!valid?'Blocked · adjust placement':recover?'Restoring '+(f.frame.time-patch.from.time).toFixed(2)+'s':!amount?'Adjust to preview':rotate?'Clear to rotate':amount.toFixed(2)+' '+unit+' change');
@@ -425,9 +447,20 @@ act('bookmark',()=>{
   if(i<0)marks.push({at:f.at});else marks.splice(i,1);
   notify(i<0?'Bookmark saved in Timelines':'Bookmark removed');markDirty=true
 });
-act('compare',()=>{
+act('angle',()=>{
+  view.angle=((view.angle||0)+1)%3;
+  $text('angle','Original · '+['matched','overhead','low'][view.angle]);view.dirty=true
+});
+act('compare',async()=>{
   if(!f.active)return;
-  pause();dismiss();view.compare=!view.compare;
+  pause();dismiss();
+  if(!view.compare&&f.reference.frames.length<=f.max){
+    busy=true;
+    try{await f.completeReference(t=>spinner('Simulating original · '+Math.round(t*100)+'%'))}
+    catch(e){notify(e.message);return}
+    finally{busy=false;$('loader').hidden=true;last=performance.now()}
+  }
+  view.compare=!view.compare;
   if(view.compare&&f.at===f.max)f.seek(0);
   if(view.camera===0)view.setCam(0);
   refresh()
@@ -444,15 +477,25 @@ act('ghost',()=>{
   items.forEach(([,frame],i)=>act('ghost'+i,()=>{hidePop();view.setGhost(frame);$('ghost').classList.toggle('on',!!frame)}))
 });
 act('camera',()=>{
-  pop($('camera'),cameras.map((label,n)=>btn('cam'+n,['orbit','grid-2x2','video','focus','footprints','search','scan','footprints','plane'][n],label,view.camera===n?'on':'')).join(''));
-  cameras.forEach((x,i)=>act('cam'+i,()=>{hidePop();view.setCam(i)}))
+  pop($('camera'),cameras.slice(0,free(3)?10:9).map((label,n)=>btn('cam'+n,['orbit','grid-2x2','video','focus','footprints','search','scan','footprints','plane','orbit'][n],label,view.camera===n?'on':'')).join(''));
+  cameras.slice(0,free(3)?10:9).forEach((x,i)=>act('cam'+i,()=>{hidePop();view.setCam(i)}))
 });
 act('photo',async()=>{pause();try{await view.photo();notify('4K capture saved')}catch(e){notify(e.message)}});
 act('screen',()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen().catch(()=>notify('Fullscreen unavailable')));
 function audioIcon(){$('sound').innerHTML=I(settings.sound?'volume-2':'volume-x')}
 audioIcon();act('sound',()=>{settings.sound=!settings.sound;sound(settings.sound);audioIcon();persist()});
 act('hint',()=>{if(sandbox())return openEditor();pop($('hint'),'<p>'+esc(f.level.hint||'Watch the first collision, then rewind and move an object.')+'</p>')});
+$('track').addEventListener('pointermove',e=>{
+  const rect=$('track').getBoundingClientRect(), tick=clamp(Math.round((e.clientX-rect.x)*f.max/rect.width),0,f.max);
+  const event=f.branch.frames[tick]?.events?.[0];
+  const contact=event?' · '+labelBody(event.a)+' / '+labelBody(event.b)+' · '+Math.round(event.impulse)+' N·s':'';
+  $('scrub').title=time(tick/f.hz)+contact;
+});
 const canvas=$('scene');
+canvas.addEventListener('webglcontextlost',e=>{
+  e.preventDefault();if(f&&!busy)pause();notify('Graphics interrupted. Waiting for the browser to restore the scene.')
+});
+canvas.addEventListener('webglcontextrestored',()=>{view.dirty=true;notify('Graphics restored.')});
 canvas.addEventListener('pointerdown',e=>{
   if(busy||e.button!==0||!$('editor').hidden)return;
   const {clientX:x,clientY:y}=e;
@@ -472,7 +515,7 @@ canvas.onpointermove=e=>{
       const p=view.floor(x,y,drag.p[1]);if(!p)return;
       for(const i of [0,2])$('axis'+i).value=p[i]-drag.from[i];
       $('axis0').dispatchEvent(new Event('input',{bubbles:true}))
-    }else if(view.camera>=7)view.look(e.movementX,e.movementY);
+    }else if([7,8].includes(view.camera))view.look(e.movementX,e.movementY);
     return
   }
   if(dir||view.compare||!$('editor').hidden||e.buttons||e.pointerType==='touch')return;
@@ -488,11 +531,11 @@ canvas.onpointerup=e=>{
 canvas.onpointercancel=()=>{drag=null;view.ctrl.enabled=view.camera<7};
 canvas.onpointerleave=()=>$('hover').hidden=true;
 canvas.addEventListener('wheel',e=>{
-  if(view.camera>=7){view.cam.fov=clamp(view.cam.fov+e.deltaY*.02,24,90);view.dirty=true}
+  if([7,8].includes(view.camera)){view.flyFov=clamp(view.flyFov+e.deltaY*.02,24,90);view.dirty=true}
 },{passive:true});
 function binding(e){return Object.keys(settings.bindings).find(k=>settings.bindings[k]===e.code)}
 window.addEventListener('keydown',e=>{
-  if(busy||$('menu').open||e.target.matches('input:not([type=range]),textarea,select')||e.metaKey||e.ctrlKey||e.altKey)return;
+  if(busy||$('menu').open||e.target.matches('input:not([type=range]),textarea,select:not(#speed)')||e.metaKey||e.ctrlKey||e.altKey)return;
   if(!ready){ready=true;sound(settings.sound)}
   let k=binding(e);
   if(!k)return;
@@ -501,7 +544,7 @@ window.addEventListener('keydown',e=>{
   const pick=()=>selection>=0?selection:firstEditable();
   if(!$('editor').hidden&&k!=='menu'&&!view.keys.has(k)&&!['left','right','back','forward','rise','lower','fast'].includes(k))return;
   const controls={play:()=>dir?pause():play(1),rewind:()=>play(-2),advance:()=>play(3),restart,select:()=>select(pick()),move:()=>select(pick(),'move'),rotate:()=>select(pick(),'rotate'),branch:fork,
-    camera:()=>view.setCam((view.camera+1)%cameras.length),
+    camera:()=>view.setCam((view.camera+1)%(free(3)?10:9)),
     tool:()=>select(pick(),['move','rotate','push','recover'][(['move','rotate','push','recover'].indexOf(tool)+1)%4]),
     menu:()=>{if(!$('editor').hidden){$('editor').querySelector('[data-act=close]').click()}else if(selection!==-1){dismiss();refresh()}else if(view.compare)$('compare').click();else prefs()}};
   if(controls[k])controls[k]();else view.keys.add(k)
@@ -514,26 +557,31 @@ document.addEventListener('visibilitychange',()=>last=performance.now());
 function gallery(mode=f?.mode==='custom'?'sandbox':f?.mode||'campaign'){
   if(mode==='custom')mode='sandbox';
   const best=i=>records[mode+'-'+i]||0;
-  const done=levels.filter((l,i)=>records['campaign-'+i]).length;
+  const done=countWins();
   const stage=levels.findIndex((l,i)=>!records['campaign-'+i]);
   const modeList=Object.entries(modes).filter(([k])=>k!=='custom').map(([k,v])=>[k,v[0]]);
   dialog('Scenarios',`<div class="row" style="flex-wrap:wrap">${sel('mode',modeList,mode)}<div class="grow"></div><small>${int(done)} / 18 campaign</small>${btn('saves','folder-open','Saved · '+saves.length)}</div>
-    <p>${esc(modes[mode][1])}</p>
+    <p>${esc(modes[mode][1]).replace('60 seconds',trialTime()+' seconds')}</p>
+    ${mode==='campaign'?`<details class="awards"><summary>Campaign rewards · ${Object.keys(rewards).filter(n=>done>=n).length} / 7</summary>
+       ${Object.entries(rewards).map(([n,name],i)=>`<p class="${done>=n?'success':''}">${done>=n?'✓':int(+n)} · <b>${name}</b> · ${['Stop one moving body up to 8 m/s.','Circle the action during playback.','Add 5 seconds to a live branch.','Invert the selected object’s spin.','Play a relay with a smaller target.','Get 15 extra seconds in Time Trial.','Enable night skies in Settings.'][i]}</p>`).join('')}</details>`:''}
+    ${mode==='chain'&&done>=12?'<label class="field">Precision relay · smaller bay<input type="checkbox" id="precisionRelay"></label>':''}
     ${mode==='endless'?`<div class="entry"><h3>Generate a challenge</h3><p>Try another arrangement or replay a known seed. Unsuccessful candidates are discarded.</p><div class="row"><input aria-label="Challenge seed" type="number" id="seed" style="width:148px" min="0" max="4294967295" value="${Date.now()>>>0}">${btn('generate','sparkles','Generate','primary')}</div></div>`:
     `<div class="levelgrid">${levels.map((l,i)=>`<button data-level="${i}" class="${(mode==='campaign'?i===stage:i===f?.index)?'on':''}"><span class="mono">${int(i+1)} &nbsp; ${esc(locations[i])}</span><b>${esc(l.title)}</b><small class="${best(i)?'success':''}">${best(i)?'✓ '+best(i)+' pts':mode==='campaign'&&i===stage?'Continue campaign':mode==='sandbox'?'Open editor':l.duration+'s  ·  '+(mode==='one'?1:mode==='perfect'?3:mode==='chain'?forMode(i,mode).budget:l.budget)+' edits'}</small></button>`).join('')}</div>`}`,true);
   $('mode').onchange=e=>gallery(e.target.value);act('saves',savedDialog);
   if(mode==='endless')act('generate',()=>start(0,'endless',null,null,null,Number($('seed').value)>>>0));
   for(const b of $$('[data-level]'))b.onclick=async()=>{
-    await start(+b.dataset.level,mode);if(mode==='sandbox'&&!$('menu').open)openEditor()
+    const level=forMode(+b.dataset.level,mode);
+    if($('precisionRelay')?.checked){level.zone.r*=.95;level.title='Precision / '+levels[+b.dataset.level].title}
+    await start(+b.dataset.level,mode,level);if(mode==='sandbox'&&!$('menu').open)openEditor()
   }
 }
 act('gallery',()=>gallery());
 function investigate(){
-  const event=f.reference.frames.flatMap(a=>a.events).find(e=>e.a>=0&&e.b>=0);
+  const event=firstCollision();
   if(!event){detect=true;skip();return}
   const pair=[labelBody(event.a),labelBody(event.b)].sort();
   const names=[...new Set(f.level.bodies.map(d=>d.name))].sort().map(n=>[n,n]);
-  dialog('Physics detective',`<p>Which two objects made the first recorded contact with each other? Ignore the ground. Order doesn’t matter.</p>
+  dialog('Physics detective',`<p>Which two objects made the first major impact? Ignore the ground and slight settling movements. Order doesn’t matter.</p>
    <div class="row">${sel('obj1',names,'')}${sel('obj2',names,'')}</div>
    <p id="verdict">The impact happened at ${event.time.toFixed(2)} s.</p>
    <div class="row">${btn('find','check','Check pair','primary')}${btn('replay','rotate-ccw','Watch again')}</div>`);
@@ -547,6 +595,7 @@ function investigate(){
 function timelines(){
   if(busy)return;
   dialog('Timelines',`<div class="row">${btn('save','save','Save session','primary')}${btn('open','folder-open','Saved')}<div class="grow"></div><small>${f.memory.toFixed(1)} / 80 MiB</small></div>
+    ${free(6)&&f.active&&f.level.duration+5<=f.options.duration?btn('extend','timer','Extend session by 5 s'):''}
     <p>Edits in a recorded future create a new take. The original stays available.</p>
     ${f.branches.map((b,i)=>{
       const r=f.result(b),complete=b.frames.length>f.max;
@@ -559,6 +608,17 @@ function timelines(){
         ${b.edits.map((e,j)=>btn('jump'+i+'e'+j,'git-fork',esc(e.action)+' '+time(e.at/f.hz))).join('')}</div></div>`
     }).join('')}<small>Orange bars show impacts. Yellow diamonds are bookmarks, green marks are edits, purple marks indicate branches.</small>`);
   act('save',saveCurrent);act('open',savedDialog);
+  if($('extend'))act('extend',async()=>{
+    $('menu').close();
+    if(f.memory+estimate(f.level.bodies.length,f.hz,5)*f.branches.length/1048576>77)return notify('Save and remove an older branch first.');
+    f.level.duration+=5;f.max+=5*f.hz;
+    for(const b of f.branches)delete b.score;
+    busy=true;
+    try{await f.completeReference(t=>spinner('Extending original · '+Math.round(t*100)+'%'))}
+    catch(e){notify(e.message)}
+    finally{busy=false;$('loader').hidden=true;last=performance.now()}
+    $('scrub').max=f.max;$text('total','/  '+time(f.max/f.hz));refresh()
+  });
   for(const el of $$('[data-name]'))el.onchange=()=>{const b=f.branches[el.dataset.name];b.name=el.value.trim()||b.name;refresh()};
   const use=(i,at)=>{$('menu').close();dismiss();view.compare=false;f.use(i,at);watched=true;refresh()};
   f.branches.forEach((b,i)=>{
@@ -623,6 +683,7 @@ function prefs(){
     ${list('Move precision · m','precision',[.01,.05,.1,.25])}
     ${tick('Slow motion on the first impact','dramatic')}
     ${tick('Interpolate playback','interpolate')}
+    ${countWins()>=18?tick('Midnight shift · new campaign scenes','midnight'):''}
     <details><summary>Simulation & recording</summary>
     ${list('Sandbox body limit','limit',[32,48,64,96,128])}
     ${list('Solver iterations','solver',[4,6,8,12,16])}
@@ -659,6 +720,7 @@ function prefs(){
     const old=settings.quality,backend=settings.backend;
     for(const k of ['limit','hz','duration','solver','debris','quality','precision'])settings[k]=val(k);
     for(const k of ['compression','dramatic','interpolate'])settings[k]=$('pre'+k).checked;
+    if($('premidnight'))settings.midnight=$('premidnight').checked;
     settings.backend=$('prebackend').value;settings.bindings=map;
     await persist();$('menu').close();
     if(old!==settings.quality){

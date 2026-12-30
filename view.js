@@ -5,7 +5,7 @@ import * as world from './world.js';
 import {read,bounds} from './physics.js';
 const V=T.Vector3,Q=T.Quaternion, v=(a)=>new V(...a), clamp=T.MathUtils.clamp;
 const $=id=>document.getElementById(id);
-export const cameras=['Orbit','Overhead','Tracking','Follow object','Ground','Macro','Impact','Walk','Fly'];
+export const cameras=['Orbit','Overhead','Tracking','Follow object','Ground','Macro','Impact','Walk','Fly','Orbit shot'];
 const pose=(obj,a)=>{obj.position.fromArray(a.p);obj.quaternion.fromArray(a.q)};
 const sharedGhost=new T.MeshBasicMaterial({transparent:true,opacity:.26,depthWrite:false,color:0x83ffde});
 function ghost(mesh) {
@@ -81,14 +81,20 @@ export class View {
     this.accuracy=1;this.resize();
     this.r.shadowMap.enabled=quality>0;
     this.r.toneMappingExposure=f.level.exposure||this.settings.exposure||1.06;
-    this.ground?.dispose();
+    this.ground?.dispose();this.ground=null;
+    this.finish?.dispose();this.finish=null;
+    if(quality>=2&&this.r.isWebGLRenderer){
+      const {Finish}=await import('./finish.js');this.finish=new Finish()
+    }
     for(const a of this.meshes)release(a);
     this.ao.forEach(dispose);dispose(this.zone);
     this.ao=[];this.history=[];this.meshes=[];this.zone=null;
+    for(const m of this.anchors||[])dispose(m);
+    this.anchors=[];
     this.scene=new T.Scene();this.scene.add(this.box,this.path,this.vector,this.traces,this.dot);
     this.overlay=new T.Group();this.scene.add(this.overlay);
     this.zoneGhost=null;this.appearance=[];
-    const loads=new Map();let n=0;
+    let n=0;
     // Start unique downloads together. Each clone gets an independent transform.
     await Promise.all(bodies.map(async(d,i)=>{
       const obj=await model(d.asset,d.size,quality);
@@ -114,25 +120,56 @@ export class View {
     if(targetPose){
       this.zoneGhost=ghost(this.meshes[target]);pose(this.zoneGhost,targetPose);this.scene.add(this.zoneGhost)
     }
+    // Functional supports. World welds reach a crossbar, cargo straps
+    // follow the local load frame. A broken link removes its load path.
+    const brace=(size,center,id,color=0x3b4149)=>{
+      const m=new T.Mesh(new T.BoxGeometry(...size),new T.MeshStandardMaterial({color,roughness:.55,metalness:.51}));
+      m.position.fromArray(center);m.castShadow=quality>0;m.receiveShadow=true;m.userData.id=id;
+      this.anchors.push(m);this.scene.add(m);return m
+    };
+    for(const [i,d] of bodies.entries()){
+      if(!d.link)continue;
+      const [x,y,z]=d.p,[w,h,b]=d.size;
+      if(d.link.to===-1){
+        const ceiling=Math.max(7.7,y+h/2+1.8),span=ceiling-y-h/2;
+        brace([22,.21,.25],[0,ceiling,z],-1);
+        for(const sign of [-1,1]){
+          const u=x+sign*w*.34;
+          brace([.044,span,.044],[u,ceiling-span/2,z],i);
+          brace([.14,.16,.22],[u,y+h/2,z],i,0xff802b)
+        }
+      }else if(bodies[d.link.to].vehicle){
+        for(const sign of [-1,1]){
+          const add=(size,c)=>{
+            const m=brace(size,c,i,0xe07427);m.userData.local=true;this.meshes[i].add(m)
+          };
+          add([.055,.016,b+.03],[sign*w*.31,h/2+.011,0]);
+          for(const side of [-1,1])add([.056,h+.05,.018],[sign*w*.31,-.014,side*(b/2+.009)])
+        }
+      }
+    }
+    this.heightBias=Math.max(0,Math.max(...bodies.map(b=>b.p[1]+Math.min(b.size[1],1.5)*.5))-3.1)*.46;
+    this.follow=target;
     const xMax=Math.max(...bodies.map(d=>Math.abs(d.p[0])+d.size[0]*.37),4.1);
-    this.fit=Math.max(1,xMax/5.25,1.29*innerHeight/innerWidth);
+    this.fit=Math.max(1+this.heightBias*.23,xMax/5.25,1.29*innerHeight/innerWidth);
     this.setCam(0);this.dirty=true
   }
   get subject(){return this.pick>=0?this.pick:this.f.level.target||0}
   setCam(mode){
-    this.camera=mode;
+    this.camera=mode;this.safe=null;this.flyFov=43;this.finish?.reset();
     const f=this.f,c=this.cam,o=this.ctrl,sub=this.subject,point=v(read(f.frame,sub).p),size=Math.max(...f.level.bodies[sub].size);
-    const center=new V(-.12,.72,0);
+    const center=new V(-.12,.72+this.heightBias,0);
     let p=new V(3.05,3.35,8.56).multiplyScalar(this.fit);
     if(mode===1)p.set(0,12.5*this.fit,.001);
     if(mode===2)p.set(-3.6,2.7,8.15).multiplyScalar(this.fit);
+    if(mode===3)this.follow=sub;
     if(mode===3||mode===5){center.copy(point);p.copy(point).add(new V(.98,.6,1.63).multiplyScalar(mode===5?Math.max(.5,size)*.99:2.45))}
     if(mode===4)p.set(-4,.39,8.4);
     if(mode===6){
       const hit=f.reference.frames.flatMap(a=>a.events).sort((a,b)=>b.impulse-a.impulse)[0];
       if(hit){center.copy(v(hit.p));p.copy(center).add(new V(2,1.49,4.3))}
     }
-    if(mode>=7){p.set(-1,mode===7?1.68:3.9,4.9);center.y=1.12}
+    if(mode===7||mode===8){p.set(-1,mode===7?1.68:3.9,4.9);center.y=1.12}
     o.enabled=mode<7;o.enablePan=mode!==3;
     o.target.copy(center);c.position.copy(p);c.lookAt(center);o.update();
     this.change(mode);this.dirty=true
@@ -145,13 +182,18 @@ export class View {
   }
   move(dt,playing){
     const o=this.ctrl,c=this.cam,f=this.f;
+    if(this.camera===9){
+      const a=-.86+1.72*f.at/f.max;
+      c.position.set(Math.sin(a)*8.9*this.fit,3.32*this.fit,Math.cos(a)*8.9*this.fit);
+      c.lookAt(-.12,.86,0)
+    }
     if(this.camera===2&&playing){
       const t=f.at/f.max, body=read(f.frame,0);
       c.position.set((-3.6+6*t)*this.fit,(2.8+Math.sin(t*3.14)*1.25)*this.fit,8.25*this.fit);
-      o.target.set(clamp(body.p[0]*.25,-.8,1),.73,0);this.dirty=true
+      o.target.set(clamp(body.p[0]*.25,-.8,1),.73+this.heightBias,0);this.dirty=true
     }
     if(this.camera===3){
-      const goal=v(read(f.frame,this.subject).p);
+      const goal=v(read(f.frame,this.follow??this.subject).p);
       c.position.add(goal.clone().sub(o.target));o.target.copy(goal)
     }
     if(this.keys.size){
@@ -167,7 +209,7 @@ export class View {
     c.position.x=clamp(c.position.x,-x+.2,x-.2);
     c.position.z=clamp(c.position.z,-z+.2,Math.max(16,10*this.fit));
     c.position.y=this.camera===7?1.68:clamp(c.position.y,.17,air?35:18);
-    if(this.camera>=7&&this.dirty){
+    if((this.camera===7||this.camera===8)&&this.dirty){
       const hit=this.meshes.some(obj=>new T.Box3().setFromObject(obj).expandByScalar(.06).containsPoint(c.position));
       if(hit&&this.safe)c.position.copy(this.safe);else this.safe=c.position.clone()
     }
@@ -218,6 +260,7 @@ export class View {
       s.material.opacity=.62*Math.max(0,1-Math.max(0,obj.position.y-b.size[1]/2)*1.5);
       s.visible=s.material.opacity>.04;
     }
+    for(const m of this.anchors)if(m.userData.id!==-1)m.visible=read(frame,m.userData.id).linked;
     this.box.visible=this.pick!==-1&&!this.compare;
     if(this.box.visible){
       const obj=this.meshes[this.pick];
@@ -226,7 +269,8 @@ export class View {
     }
     this.overlay.visible=!this.compare;
     for(const [g,i]of this.history)g.visible=g.position.distanceToSquared(this.meshes[i].position)>.0001||g.quaternion.angleTo(this.meshes[i].quaternion)>.012;
-    this.path.visible=this.dot.visible=this.vector.visible=this.analyze;
+    this.path.visible=this.dot.visible=this.analyze;
+    this.vector.visible=this.analyze||!!this.preview?.v;
     const frames=original?f.reference.frames:f.branch.frames;
     if(this.analyze){
       const idx=this.subject,a=read(frame,idx),p=this.path.geometry.attributes.position;
@@ -234,6 +278,9 @@ export class View {
       for(let j=0;j<frames.length;j+=Math.ceil(frames.length/1024))p.setXYZ(n++,...read(frames[j],idx).p);
       p.needsUpdate=true;this.path.geometry.setDrawRange(0,n);
       this.dot.position.fromArray(a.p);
+    }
+    if(this.vector.visible){
+      const a=this.preview?.v?this.preview:read(frame,this.subject);
       const e=this.vector.geometry.attributes.position;e.setXYZ(0,...a.p);
       e.setXYZ(1,...a.p.map((c,i)=>c+a.v[i]*.25));e.needsUpdate=true
     }
@@ -258,7 +305,7 @@ export class View {
     const {r,cam:c,w,h,f}=this;
     if(!f||!this.ground)return;
     const split=this.compare,viewW=split?Math.floor(w/2):w;
-    c.aspect=viewW/h;c.fov=split?Math.min(86,43*1.53):43;
+    c.aspect=viewW/h;c.fov=split?Math.min(86,43*1.53):(this.camera===7||this.camera===8)?this.flyFov:43;
     c.updateProjectionMatrix();
     const ratio=r.isWebGPURenderer?1:r.getPixelRatio();
     r.setScissorTest(split);
@@ -268,7 +315,17 @@ export class View {
       const left=split&&pass?viewW:0;
       r.setViewport(left/ratio,0,viewW/ratio,h/ratio);
       if(split)r.setScissor(left,0,viewW,h);
-      r.render(this.scene,c)
+      if(this.finish&&!split&&!this.analyze){
+        const focus=this.camera===5?c.position.distanceTo(this.meshes[this.subject].position):0;
+        const refl=({warehouse:.55,lab:.7,living:.3,showroom:.58,office:.34,workshop:.38,apartment:.29,factory:.37})[f.level.theme]||0;
+        this.finish.render(r,this.scene,c,w,h,focus,this.settings.quality,this.moving&&!photo,refl)
+      }else if(split&&!pass&&this.angle){
+        const other=this.secondCamera??=new T.PerspectiveCamera();
+        other.copy(c);
+        if(this.angle===1)other.position.set(0,11.65*this.fit,.001);
+        else other.position.set(-3.2,1.46,9.7).multiplyScalar(this.fit);
+        other.lookAt(0,.8+this.heightBias,0);r.render(this.scene,other)
+      }else r.render(this.scene,c)
     }
     r.setScissorTest(false);r.setViewport(0,0,w,h);
     const tag=$('tag'),mesh=this.meshes[f.level.target];
@@ -282,8 +339,9 @@ export class View {
     this.dirty=false
   }
   async photo(){
-    this.resize(true);this.render(0,true);
+    this.resize(true);
     try{
+      this.render(0,true);
       const a=document.createElement('a');
       const data=await new Promise(resolve=>this.r.domElement.toBlob(resolve,'image/png'));
       if(!data)throw Error('Unable to capture at this resolution.');
